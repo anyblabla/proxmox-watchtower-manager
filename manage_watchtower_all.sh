@@ -3,13 +3,13 @@
 # Script: manage_watchtower_all.sh
 # Description: Gestion de Watchtower pour tous les LXC (All states) via Tags.
 # Features: Auto-start/stop LXC, Tag filtering (watchtower), Docker wait-loop,
-#           migration Gotify legacy -> Shoutrrr, nettoyage des sauvegardes
-#           .bkp/.bak, restart policy validée, détection des clés absentes.
+#           migration Gotify legacy -> Shoutrrr, recherche multi-dossiers,
+#           échappement sed, nettoyage des sauvegardes *.bkp/*.bak.
 # Author: Amaury aka BlablaLinux
 # Website: https://blablalinux.be
 # Wiki: https://wiki.blablalinux.be/fr/script-gestion-watchtower
 # License: GPL-3.0
-# Version: 2.1.0
+# Version: 2.2.0
 # ==============================================================================
 
 MENU="
@@ -35,6 +35,23 @@ MENU="
  [Q] ❌ Quitter
 "
 
+# --- GARDE-FOUS ---
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "❌ Ce script doit être lancé en root."
+    exit 1
+fi
+if ! command -v pct >/dev/null 2>&1; then
+    echo "❌ Commande 'pct' introuvable : ce script doit être lancé sur un nœud Proxmox VE."
+    exit 1
+fi
+
+# --- UTILITAIRE : échappement d'une valeur pour la partie "remplacement" de sed ---
+# Échappe \ & | # / (quel que soit le délimiteur utilisé par le sed appelant).
+_sed_escape() {
+    printf '%s' "$1" | sed -e 's,[\\&|#/],\\&,g'
+}
+
 # --- FONCTION MAÎTRESSE (Filtrage par Tag et Gestion d'état) ---
 
 run_action_on_all() {
@@ -44,7 +61,7 @@ run_action_on_all() {
         # Récupération des tags du LXC
         tags=$(pct config "$lxc_id" | grep "^tags:" | awk '{print $2}')
 
-        # --- CORRECTION FILTRAGE PAR MOT ENTIER ---
+        # --- FILTRAGE PAR MOT ENTIER ---
         if echo "$tags" | grep -qE "(^|;)watchtower(;|$)" ; then
             initial_status=$(pct status "$lxc_id" | awk '{print $2}')
             hostname=$(pct config "$lxc_id" | grep "^hostname:" | awk '{print $2}')
@@ -83,8 +100,6 @@ run_action_on_all() {
         if pct exec "$lxc_id" -- docker ps >/dev/null 2>&1; then
             if [ "$was_stopped" = true ]; then
                 # Petite pause : juste après le boot, le FS/IO peut encore être chargé
-                # (démarrage des services), on laisse le système se stabiliser avant
-                # de scanner les fichiers.
                 sleep 3
             fi
             $action_func "$lxc_id"
@@ -111,6 +126,7 @@ _status() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
+
 _start() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
@@ -121,7 +137,11 @@ _start() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
-_stop() { pct exec "$1" -- docker stop watchtower >/dev/null 2>&1 && echo "🛑 Arrêté." || echo "🚫 Conteneur watchtower introuvable/déjà arrêté."; }
+
+_stop() {
+    pct exec "$1" -- docker stop watchtower >/dev/null 2>&1 && echo "🛑 Arrêté." || echo "🚫 Conteneur watchtower introuvable/déjà arrêté."
+}
+
 _restart() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
@@ -132,19 +152,18 @@ _restart() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
+
 _view() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
         echo "📄 $compose_file"
-        pct exec "$1" -- sh -c "grep -E 'image:|restart:|WATCHTOWER_NO_STARTUP_MESSAGE|WATCHTOWER_CLEANUP|WATCHTOWER_SCHEDULE|WATCHTOWER_TIMEOUT|WATCHTOWER_NOTIFICATION_GOTIFY_URL|WATCHTOWER_NOTIFICATION_GOTIFY_TOKEN|WATCHTOWER_NOTIFICATIONS|WATCHTOWER_NOTIFICATION_URL' $compose_file"
+        pct exec "$1" -- sh -c "grep -E 'image:|restart:|TZ=|WATCHTOWER_NO_STARTUP_MESSAGE|WATCHTOWER_CLEANUP|WATCHTOWER_SCHEDULE|WATCHTOWER_DISABLE_CONTAINERS|WATCHTOWER_TIMEOUT|WATCHTOWER_NOTIFICATION_GOTIFY_URL|WATCHTOWER_NOTIFICATION_GOTIFY_TOKEN|WATCHTOWER_NOTIFICATIONS|WATCHTOWER_NOTIFICATION_URL' $compose_file"
     else
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
 
 # Modifie une clé "- CLE=valeur" de la section environment.
-# v2.1 : si la clé n'existe pas dans le compose, on le signale et on ne
-# touche à rien (pas de down/up inutile, pas de faux "mis à jour").
 _modify_key() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
@@ -152,7 +171,8 @@ _modify_key() {
             echo "⚠️  Clé $GLOBAL_KEY absente de $compose_file : rien modifié."
             return
         fi
-        pct exec "$1" -- sed -i "s|^\s*-\s*$GLOBAL_KEY=.*|      - $GLOBAL_KEY=$GLOBAL_VAL|" "$compose_file"
+        val_esc=$(_sed_escape "$GLOBAL_VAL")
+        pct exec "$1" -- sed -i "s|^\s*-\s*$GLOBAL_KEY=.*|      - $GLOBAL_KEY=$val_esc|" "$compose_file"
         dir=$(dirname "$compose_file")
         pct exec "$1" -- sh -c "cd $dir && docker compose down && docker compose up -d"
         echo "✅ $GLOBAL_KEY mis à jour."
@@ -160,10 +180,12 @@ _modify_key() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
+
 _set_image() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
-        pct exec "$1" -- sed -i "s#^[[:space:]]*image: .*#    image: $GLOBAL_VAL#" "$compose_file"
+        val_esc=$(_sed_escape "$GLOBAL_VAL")
+        pct exec "$1" -- sed -i "s#^[[:space:]]*image: .*#    image: $val_esc#" "$compose_file"
         dir=$(dirname "$compose_file")
         pct exec "$1" -- sh -c "cd $dir && docker compose down && docker compose up -d"
         echo "✅ Image mise à jour."
@@ -171,6 +193,7 @@ _set_image() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
+
 _random_sched() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
@@ -183,10 +206,14 @@ _random_sched() {
         echo "🚫 Compose Watchtower introuvable pour ce LXC."
     fi
 }
-_prune() { echo "🧹 Pruning images..."; pct exec "$1" -- docker image prune -a -f; }
+
+_prune() {
+    echo "🧹 Pruning images..."
+    pct exec "$1" -- docker image prune -a -f
+}
 
 # Restart policy : valeurs Docker valides = always | no | unless-stopped | on-failure
-# v2.1 : "no" est écrit entre guillemets (sinon booléen false en YAML 1.1).
+# "no" est écrit entre guillemets (sinon booléen false en YAML 1.1).
 _set_policy() {
     compose_file=$(find_watchtower_compose "$1")
     if [ -n "$compose_file" ]; then
@@ -209,32 +236,21 @@ _set_policy() {
 }
 
 # Recherche large : n'importe quel docker-compose.yml/.yaml contenant une image watchtower
-# (containrrr/watchtower ou nickfedor/watchtower), quel que soit le nom du dossier parent.
-# On évite de dépendre d'un dossier littéralement appelé "watchtower".
+# (containrrr/watchtower ou nickfedor/watchtower) dans /root, /opt ou /home.
 find_watchtower_compose() {
     local lxc_id="$1"
     local result
 
-    # 1) Recherche rapide et ciblée : chemin contenant "watchtower", profondeur limitée.
     result=$(timeout 8s pct exec "$lxc_id" -- sh -c "find /root /opt /home -maxdepth 4 -type f \( -iname 'docker-compose.yml' -o -iname 'docker-compose.yaml' \) -path '*watchtower*' 2>/dev/null | head -n1")
     if [ -n "$result" ]; then
         echo "$result"
         return
     fi
 
-    # 2) Repli : scan large par contenu (plus lent), au cas où le dossier ne contient
-    #    pas "watchtower" dans son nom. Timeout plus généreux.
-    timeout 20s pct exec "$lxc_id" -- sh -c "grep -rlE 'image:[[:space:]]*(containrrr|nickfedor)/watchtower' /root /opt /home 2>/dev/null | head -n1"
+    timeout 20s pct exec "$lxc_id" -- sh -c "grep -rlE --include='docker-compose.y*ml' 'image:[[:space:]]*(containrrr|nickfedor)/watchtower' /root /opt /home 2>/dev/null | head -n1"
 }
 
 # --- MIGRATION GOTIFY LEGACY -> SHOUTRRR ---
-#
-# Lit WATCHTOWER_NOTIFICATION_GOTIFY_URL / _TOKEN, construit une URL
-# gotify://host[:port]/token (avec ?disabletls=yes si l'URL d'origine est en http://),
-# supprime les 3 anciennes clés (URL, TOKEN, TLS_SKIP_VERIFY) et l'entrée
-# "gotify" de WATCHTOWER_NOTIFICATIONS si elle est seule, puis insère
-# WATCHTOWER_NOTIFICATION_URL. Le fichier est sauvegardé en .bak avant modif.
-
 _migrate_gotify() {
     lxc_id="$1"
     compose_file=$(find_watchtower_compose "$lxc_id")
@@ -243,16 +259,15 @@ _migrate_gotify() {
         return
     fi
 
-    url_line=$(pct exec "$lxc_id" -- grep -E 'WATCHTOWER_NOTIFICATION_GOTIFY_URL=' "$compose_file" 2>/dev/null)
-    token_line=$(pct exec "$lxc_id" -- grep -E 'WATCHTOWER_NOTIFICATION_GOTIFY_TOKEN=' "$compose_file" 2>/dev/null)
+    url_line=$(pct exec "$lxc_id" -- grep -E '^[[:space:]]*-[[:space:]]*WATCHTOWER_NOTIFICATION_GOTIFY_URL=' "$compose_file" 2>/dev/null)
+    token_line=$(pct exec "$lxc_id" -- grep -E '^[[:space:]]*-[[:space:]]*WATCHTOWER_NOTIFICATION_GOTIFY_TOKEN=' "$compose_file" 2>/dev/null)
 
     if [ -z "$url_line" ] || [ -z "$token_line" ]; then
         echo "ℹ️  Aucune config Gotify legacy trouvée (déjà migré ou non configuré). LXC ignoré."
         return
     fi
 
-    # Détecter si un notifier autre que gotify est aussi déclaré (config plus complexe -> pas d'auto-suppression)
-    notif_line=$(pct exec "$lxc_id" -- grep -E 'WATCHTOWER_NOTIFICATIONS=' "$compose_file" 2>/dev/null)
+    notif_line=$(pct exec "$lxc_id" -- grep -E '^[[:space:]]*-[[:space:]]*WATCHTOWER_NOTIFICATIONS=' "$compose_file" 2>/dev/null)
     notif_val=$(echo "$notif_line" | sed -E 's/.*WATCHTOWER_NOTIFICATIONS=//; s/"//g' | tr -d '[:space:]')
 
     old_url=$(echo "$url_line" | sed -E 's/.*WATCHTOWER_NOTIFICATION_GOTIFY_URL=//; s/"//g' | tr -d '[:space:]')
@@ -271,10 +286,8 @@ _migrate_gotify() {
     echo "🔎 LXC $lxc_id : ancienne URL = $old_url"
     echo "   -> Nouvelle URL Shoutrrr : $new_url"
 
-    # Sauvegarde
     pct exec "$lxc_id" -- cp "$compose_file" "${compose_file}.bak"
 
-    # Suppression des anciennes clés
     pct exec "$lxc_id" -- sed -i '/WATCHTOWER_NOTIFICATION_GOTIFY_URL=/d' "$compose_file"
     pct exec "$lxc_id" -- sed -i '/WATCHTOWER_NOTIFICATION_GOTIFY_TOKEN=/d' "$compose_file"
     pct exec "$lxc_id" -- sed -i '/WATCHTOWER_NOTIFICATION_GOTIFY_TLS_SKIP_VERIFY=/d' "$compose_file"
@@ -286,7 +299,6 @@ _migrate_gotify() {
         echo "    Cette ligne n'a PAS été supprimée automatiquement, vérifie-la manuellement."
     fi
 
-    # Insertion de la nouvelle clé juste après la ligne "environment:"
     pct exec "$lxc_id" -- sed -i "/^\s*environment:/a\\      - WATCHTOWER_NOTIFICATION_URL=${new_url}" "$compose_file"
 
     dir=$(dirname "$compose_file")
@@ -295,12 +307,6 @@ _migrate_gotify() {
 }
 
 # --- NETTOYAGE DES SAUVEGARDES (.bkp et .bak) ---
-#
-# Cherche, dans le même dossier que le docker-compose.yml trouvé, tout fichier
-# se terminant par .bkp (anciennes sauvegardes manuelles) ou .bak (générés par
-# l'option 15) et les supprime. Les .bak contiennent l'ancien token Gotify en
-# clair : à supprimer une fois la migration validée.
-
 _cleanup_backups() {
     lxc_id="$1"
     compose_file=$(find_watchtower_compose "$lxc_id")
@@ -343,7 +349,7 @@ while true; do
         7) GLOBAL_KEY="WATCHTOWER_NO_STARTUP_MESSAGE" ; read -rp "true/false : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
         8) GLOBAL_KEY="WATCHTOWER_CLEANUP" ; read -rp "true/false : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
         9) run_action_on_all _random_sched ;;
-        10) GLOBAL_KEY="WATCHTOWER_SCHEDULE" ; read -rp "Spring Cron : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
+        10) GLOBAL_KEY="WATCHTOWER_SCHEDULE" ; read -rp "Cron à 6 champs (ex: 0 10 15 ? * 6) : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
         11) GLOBAL_KEY="WATCHTOWER_TIMEOUT" ; read -rp "Valeur : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
         12) GLOBAL_KEY="WATCHTOWER_NOTIFICATION_URL" ; read -rp "Nouvelle URL Shoutrrr (ex: gotify://host:port/token?disabletls=yes) : " GLOBAL_VAL ; run_action_on_all _modify_key ;;
         13) read -rp "Image : " GLOBAL_VAL ; run_action_on_all _set_image ;;

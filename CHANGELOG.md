@@ -1,30 +1,25 @@
 # Changelog 📝
 
-## [2.1.0] - 2026-11-22
+## [2.2.0] - 2026-12-17
 ### Ajouté
-- Validation de la saisie de la restart policy (option 6) : seules les valeurs `always`, `no`, `unless-stopped` et `on-failure` sont acceptées.
-- Détection des clés absentes dans `manage_watchtower_all.sh` : un avertissement est affiché si la clé à modifier (options 7, 8, 10, 11 et 12) ou la ligne `restart:` n'existe pas dans le compose du LXC.
-- Demande de confirmation avant la suppression des sauvegardes (option 16).
+- Garde-fous au démarrage (vérification `root` et présence de la commande `pct`).
+- Échappement des caractères spéciaux `sed` (`&`, `|`, `\`, `#`, `/`) via `_sed_escape` pour les URLs Shoutrrr et les noms d'images.
+- Option `[12]` pour modifier `WATCHTOWER_NOTIFICATION_URL` (Shoutrrr).
+- Option `[15]` pour migrer les anciennes variables Gotify legacy vers `WATCHTOWER_NOTIFICATION_URL` avec sauvegarde `.bak`.
+- Option `[16]` pour nettoyer les anciennes sauvegardes `*.bkp` et `*.bak`.
+- Affichage de `WATCHTOWER_DISABLE_CONTAINERS`, `TZ` et des variables de notification dans l'option `[5]`.
+- Prompt précisé pour l'option `[10]` (cron à 6 champs).
 
 ### Modifié
-- L'option de nettoyage des sauvegardes (16) supprime désormais les fichiers `*.bkp` **et** `*.bak` du dossier du compose Watchtower. Les `.bak` générés par la migration contiennent l'ancien token Gotify en clair et peuvent maintenant être supprimés une fois la migration validée.
+- Filtrage strict par mot entier sur le tag Proxmox `watchtower`.
+- Recherche des fichiers Compose étendue à `/root`, `/opt` et `/home`, avec repli par contenu limité aux `docker-compose.y*ml` (ignore les `.bak`/`.bkp`) et support de `containrrr/watchtower` et `nickfedor/watchtower`.
+- Planification aléatoire passée au samedi (`0 $minute $hour ? * 6`).
+- Pause de stabilisation après le démarrage d'un LXC éteint.
+- Migration Gotify ancrée uniquement sur les lignes `- CLE=` (ignore les lignes commentées).
 
 ### Corrigé
-- Restart policy : la valeur `none` n'existe pas dans Docker et laissait Watchtower arrêté après le redémarrage. Elle est remplacée par `no`, écrit entre guillemets (`restart: "no"`) pour éviter son interprétation en booléen par YAML 1.1.
-- Faux message « mis à jour » lorsque la clé n'existait pas dans le compose : le script ne modifie plus rien et ne redémarre plus Watchtower dans ce cas.
-
-## [2.0.0] - 2026-08-01
-### Ajouté
-- Migration automatique des notifications Gotify legacy vers le format Shoutrrr (`WATCHTOWER_NOTIFICATION_URL`) via une nouvelle option de menu (15).
-- Option de nettoyage des anciennes sauvegardes de compose `.bkp` (16), sans toucher aux `.bak` générés par la migration.
-- Messages d'erreur explicites lorsque le `docker-compose.yml` de Watchtower est introuvable.
-
-### Modifié
-- Recherche du fichier compose en deux temps (chemin ciblé puis recherche par contenu) pour plus de fiabilité, notamment sur les LXC volumineux ou fraîchement démarrés.
-- L'option 12 édite désormais directement `WATCHTOWER_NOTIFICATION_URL` (Shoutrrr) plutôt que l'ancienne variable `WATCHTOWER_NOTIFICATION_GOTIFY_URL`.
-
-### Corrigé
-- Ajout d'une pause de stabilisation (3s) après le démarrage d'un LXC éteint, pour éviter les faux négatifs de recherche liés à un système encore en cours de démarrage.
+- Politique de redémarrage Docker valide (`always`, `no`, `unless-stopped`, `on-failure`) avec écriture de `"no"` entre guillemets en YAML.
+- Détection des clés absentes dans `_modify_key` et `_set_policy` (plus de faux message de mise à jour ni de redémarrage inutile).
 
 ## [1.1.0] - 2026-01-05
 ### Ajouté
